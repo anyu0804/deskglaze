@@ -1872,6 +1872,8 @@ impl App {
     // ---------- 鼠标 ----------
 
     pub fn island_down(&mut self, b: u8, x: i32, y: i32) {
+        // 岛不抢焦点，点回岛上不会让菜单失焦。右键留给 island_up 切换菜单。
+        if b != 1 && matches!(self.pop, Some(popup::Popup { kind: popup::Kind::Menu(_), .. })) { self.close_pop(); }
         // 按下到松开之间别让悬停展开，否则松开可能点到刚出现的页签。
         if b == 0 && self.island.as_ref().is_some_and(|i| !i.open && i.over.is_none()) { self.untimer(T_ISLE); }
         let Some(i) = &mut self.island else { return };

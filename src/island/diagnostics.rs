@@ -125,8 +125,12 @@ pub fn audit(a: &mut App) -> Vec<String> {
     let dot = a.island.as_ref().unwrap().hits.iter().find(|h| h.1 == Do::Page(A::Job(0))).map(|h| h.0);
     if let Some(q) = dot {
         let (x, y) = (((q.x + q.w / 2.0) * a.scale) as i32, ((q.y + q.h / 2.0) * a.scale) as i32);
+        a.island_down(1, x, y);
+        a.island_up(1, x, y);
+        ck("右键圆点打开菜单", matches!(a.pop, Some(popup::Popup { kind: popup::Kind::Menu(_), .. })));
         a.island_down(0, x, y);
         a.island_up(0, x, y);
+        ck("左键点回圆点收起菜单", a.pop.is_none());
     }
     ck("单击圆点展开对应页面", snap(a).0 && a.stage().0 == A::Job(0) && a.isle.leaf == 0);
     a.cfg.isle_multi = multi;
