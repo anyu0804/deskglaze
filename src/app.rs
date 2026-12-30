@@ -1,5 +1,5 @@
 //! 应用状态与事件处理。
-use crate::bar::{Bar, BarFit, Hit, Status};
+use crate::bar::{Bar, BarFit, Hit, Status, TrayBitmap};
 use crate::config::{log, Config, Pin};
 use crate::dock::Dock;
 use crate::fx;
@@ -697,6 +697,8 @@ pub struct App {
     pub mru: Vec<isize>,
     pub flash: HashSet<isize>,
     pub tray_blink: tray::UnreadBlink,
+    /// 原生托盘图标按图像版本缓存，顶栏、托盘面板和设置共用
+    pub(crate) tray_bitmaps: RefCell<HashMap<u64, Option<TrayBitmap>>>,
     pub bar: Bar,
     pub dock: Dock,
     pub pop: Option<Popup>,
@@ -1218,6 +1220,7 @@ impl App {
         let mut a = App {
             capture_paused: None,
             icons: Icons::new(ctl), tasks: Tasks::new(), scout: tasks::Scout::new(ctl.0 as isize), ime_ask: sys::ImeAsk::new(ctl.0 as isize), born_wait: vec![], relay: false, relay_dock: false, back: false, shape: 0, fit_on: false, osd_fade: crate::fade::Fade::new(), wins: vec![], fg: 0, game: Default::default(), mru: vec![], flash: HashSet::new(), tray_blink: Default::default(),
+            tray_bitmaps: Default::default(),
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
             pending_overlays: RefCell::default(),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
@@ -1611,7 +1614,7 @@ impl App {
         self.corner_arm();
         let n = self.cfg.clone();
         tray::badges(n.badges);
-        if n.tray_host != old.tray_host { if n.tray_host { tray::start(self.ctl) } else { tray::stop() } }
+        if n.tray_host != old.tray_host { if n.tray_host { tray::start(self.ctl) } else { tray::stop(); self.clear_tray_bitmaps(); } }
         if !n.tray_drag { self.tray_drag_cancel(); }
         if n.admin != old.admin { if n.admin { admin::start(self.ctl) } else { admin::stop() } }
         if n.own_toasts != old.own_toasts { notify::own(n.own_toasts); }
@@ -1816,7 +1819,8 @@ impl App {
         crate::raster::reset();
         self.switcher_cache = None;
         self.switcher.clear_bitmaps();
-        self.each(|a| { a.bar.tray.borrow_mut().clear(); a.dock.forget_cover(); a.clear_preview_bitmaps(); });
+        self.clear_tray_bitmaps();
+        self.each(|a| { a.dock.forget_cover(); a.clear_preview_bitmaps(); });
         if let Some(i) = &mut self.island { i.forget_resources(); }
         self.redraw_all();
         self.island_update();
@@ -3269,8 +3273,14 @@ impl App {
                 self.dirty_docks();
                 if self.cfg.desk_ink || self.cfg.accent_auto { self.home(|a| a.layer_redraw()); }
             }
-            NOTE_TRAY => { tray::save_seats(); let v = std::mem::take(&mut *tray::ALERT.lock().unwrap()); for w in v { self.alert(w); }
-                self.sync_tray_dock(); self.draw_bar(); self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Tray, .. })) { a.pop_soon(); }); }
+            NOTE_TRAY => {
+                tray::save_seats(); let v = std::mem::take(&mut *tray::ALERT.lock().unwrap()); for w in v { self.alert(w); }
+                self.sync_tray_dock(); self.draw_bar();
+                self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Tray, .. })) { a.pop_soon(); });
+                if self.prefs.as_ref().is_some_and(|p| !p.min && !p.finding && p.page.is_none() && p.guide.as_deref().is_none_or(|g| g.paused) && (p.tab, p.sec) == (2, 4)) {
+                    self.prefs_soon();
+                }
+            }
             NOTE_TASKS => { self.busy_tick(); self.dirty_docks(); if self.shows("tasks") { self.draw_bars(); } self.isle_progress(); }
             NOTE_BADGE => self.each(|a| a.dock_badges()),
             NOTE_EXPLORER => {
@@ -3334,7 +3344,7 @@ impl App {
                 // 图标陆续到达，攒一批再重绘整个面板
                 if (apps || other && !(self.pack.is_empty() && self.arts.is_empty())) && !self.icons_due { self.icons_due = true; self.timer(T_ICONS, 70); }
                 if self.toast.is_some() { self.draw_toast(); }
-                if other { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes | Kind::Panel(_) | Kind::Fan(_) | Kind::Switcher | Kind::Control, .. })) { a.pop_soon(); }); }
+                if other { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes | Kind::Panel(_) | Kind::Fan(_) | Kind::Switcher | Kind::Control | Kind::Tray, .. })) { a.pop_soon(); }); }
             }
             NOTE_USAGE => {
                 // 首次预读还没赶上面板时补画一次。后续刷新留到下次打开，避免改动鼠标下的排序。

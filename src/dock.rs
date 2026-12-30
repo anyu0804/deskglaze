@@ -1709,7 +1709,8 @@ impl App {
             .or_else(|| if source!=t && !n.aumid.is_empty() { self.icons.get(&t,&t,0,64) } else {None})
     }
     /// 托盘图标。启用了图标包时，应用平时的那张换成和 Dock 上一样的
-    pub fn tray_pic(&self, i: &crate::tray::Icon) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {
+    pub fn tray_pic(&self, i: &crate::tray::Icon, want_light: bool) -> Option<ID2D1Bitmap> {
+        if i.blank { return None; }
         // 安全删除硬件由 Explorer 托管，不能替换成文件夹图标。
         let own = if self.arts.is_empty() || i.hotplug() || !i.wont.plain(std::time::Instant::now()) { None } else { self.art(&[&i.exe], || {
             // 和 Item::names 一样，不照 java、python 找
@@ -1718,7 +1719,8 @@ impl App {
         }) };
         // 照托盘的大小读：大图直接缩到这么小有锯齿
         let n = ((self.cfg.bar_icon + 1.0) * self.scale * 2.0).round() as i32;
-        own.and_then(|f| self.icons.get(&format!("file:{n}:{f}"), f, 0, n)).or_else(|| self.bar.tray.borrow().get(&i.rev).cloned().flatten())
+        own.and_then(|f| self.icons.get(&format!("file:{n}:{f}"), f, 0, n))
+            .or_else(|| self.tray_bitmaps.borrow().get(&i.rev).and_then(Option::as_ref).map(|b| b.pick(want_light).clone()))
     }
     /// 内置图标：有自定义图片就用它，其次是图标插件的
     pub fn builtin(&self, k: &str) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> { self.cfg.image(k).or_else(|| crate::iconset::builtin(&self.arts, k)).and_then(|f| self.icons.custom_px(f, self.dock_pixels())) }

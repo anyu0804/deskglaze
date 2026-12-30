@@ -1928,7 +1928,7 @@ impl App {
             Kind::Switcher => self.switcher_content(g, p, hits, thumbs),
             Kind::Tray => {
                 // 平时只放收起来的图标；编辑时列出全部，点一下切换是否常驻
-                let ic = tray::snap(|_| true);
+                let ic = self.tray_snapshot();
                 let (show, rest) = self.cfg.tray_view(&ic);
                 // 没有顶栏、从 Dock 上打开的：全都列在这里，也就没有常驻不常驻
                 let all = self.dock_fill();
@@ -1963,7 +1963,7 @@ impl App {
                     let dim = drag.is_some_and(|d| (d.hwnd, d.uid) == (i.hwnd, i.uid));
                     p.hover(g, r, 9.0, drag.is_none() && r.has(mx, my));
                     if drag.is_none() && r.has(mx, my) { tip = tray::label(i, &ic); }
-                    if let Some(b) = self.tray_pic(i) {
+                    if let Some(b) = self.tray_pic(i, g.dark) {
                         let n = (self.cfg.bar_icon + 1.0).clamp(16.0, 20.0);
                         g.image(&b, R::new(r.x + (r.w - n) / 2.0, r.y + (r.h - n) / 2.0, n, n), if dim { 0.35 } else if edit { if on { 1.0 } else { 0.45 } } else { self.tray_blink.opacity(i) });
                     }

@@ -58,6 +58,78 @@ pub struct TrayDrag {
     pub over_more: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mono { Blank, Keep, Light, Dark }
+
+/// 从预乘 BGRA 反推原灰度的范围，兼容截断和四舍五入。哪怕只有一个彩色角标也保留原图。
+fn tray_mono(px: &[u8]) -> Mono {
+    if px.len() % 4 != 0 { return Mono::Keep; }
+    let (mut lo, mut hi, mut seen) = (0u32, 255u32, false);
+    for p in px.chunks_exact(4) {
+        let a = p[3] as u32;
+        if a == 0 { continue; }
+        if p[0] != p[1] || p[1] != p[2] || p[0] > p[3] { return Mono::Keep; }
+        seen = true;
+        let c = p[0] as u32 * 255;
+        lo = lo.max(c.saturating_sub(127).div_ceil(a));
+        hi = hi.min((c + 254) / a);
+        if lo > hi + 3 { return Mono::Keep; }
+    }
+    if !seen { Mono::Blank } else if lo.min(hi) >= 240 { Mono::Light } else if lo.max(hi) <= 15 { Mono::Dark } else { Mono::Keep }
+}
+
+fn tray_inverse(px: &[u8]) -> Vec<u8> {
+    let mut out = px.to_vec();
+    for p in out.chunks_exact_mut(4) {
+        let a = p[3];
+        // 预乘空间里白色就是 a，完全透明时残留的颜色也会清零。
+        for c in &mut p[..3] { *c = a.saturating_sub(*c); }
+    }
+    out
+}
+
+#[derive(Clone)]
+pub(crate) struct TrayBitmap<T = ID2D1Bitmap> { original: T, inverse: Option<T>, mono: Mono }
+
+impl<T> TrayBitmap<T> {
+    pub(crate) fn pick(&self, want_light: bool) -> &T {
+        if matches!((self.mono, want_light), (Mono::Light, false) | (Mono::Dark, true)) {
+            self.inverse.as_ref().unwrap_or(&self.original)
+        } else { &self.original }
+    }
+}
+
+impl TrayBitmap {
+    fn load_with<T>(n: u32, px: &[u8], mut upload: impl FnMut(u32, &[u8]) -> Option<T>) -> Option<TrayBitmap<T>> {
+        if n == 0 || px.len() != (n as usize).saturating_mul(n as usize).saturating_mul(4) { return None; }
+        let mono = tray_mono(px);
+        if mono == Mono::Blank { return None; }
+        let original = upload(n, px)?;
+        let inverse = if matches!(mono, Mono::Light | Mono::Dark) { upload(n, &tray_inverse(px)) } else { None };
+        Some(TrayBitmap { original, inverse, mono })
+    }
+    fn load(g: &Gfx, n: u32, px: &[u8]) -> Option<TrayBitmap> {
+        Self::load_with(n, px, |n, px| g.bitmap(n, px))
+    }
+}
+
+fn tray_snapshot_with<T>(
+    dry: bool,
+    bitmaps: &RefCell<HashMap<u64, Option<TrayBitmap<T>>>>,
+    snap: impl FnOnce(&dyn Fn(u64) -> bool) -> Vec<tray::Icon>,
+    mut load: impl FnMut(u32, &[u8]) -> Option<TrayBitmap<T>>,
+) -> Vec<tray::Icon> {
+    if dry { return snap(&|_| true); }
+    // 只在取快照时占锁：绘制可能被显示系统拖住（如睡眠唤醒），不能堵住托盘线程。
+    let icons = snap(&|rev| bitmaps.borrow().contains_key(&rev));
+    let mut m = bitmaps.borrow_mut();
+    m.retain(|r, _| icons.iter().any(|i| i.rev == *r));
+    for i in &icons {
+        if let Some((n, px)) = &i.px { m.entry(i.rev).or_insert_with(|| load(*n, px)); }
+    }
+    icons
+}
+
 /// 系统状态，所有屏的顶栏共用
 pub struct Status { pub net: sys::Net, pub battery: Option<(u8, bool)>, pub desks: (usize, usize), pub vol: Option<(f32, bool)>, pub ime: String,
     /// 当前输入法、它的图标和名字、此刻该画的图标和名字（没有图标才写名字，都空：只显示中英文）
@@ -130,7 +202,6 @@ pub struct Bar {
     /// 顶栏底板的物理像素水平范围 (left, right)
     pub span: (i32, i32),
     pub last: std::time::Instant,
-    pub tray: RefCell<HashMap<u64, Option<ID2D1Bitmap>>>,
 }
 
 impl Bar {
@@ -139,7 +210,7 @@ impl Bar {
         for s in [&surf, &sensor] { crate::drop::watch(s.hwnd, crate::drop::Accept::Hover); }
         Ok(Bar {
             slot: Default::default(),
-            surf, sensor, hits: vec![], overflow: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(),
+            surf, sensor, hits: vec![], overflow: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
@@ -298,6 +369,19 @@ fn bar_sensor_at(a: RECT, screen: RECT, low: bool, scale: f32) -> (i32, i32, i32
 }
 
 impl App {
+    pub(crate) fn tray_snapshot(&self) -> Vec<tray::Icon> {
+        if !self.cfg.tray_host && !cfg!(feature = "shot") { return vec![]; }
+        tray_snapshot_with(self.g.dry.get(), &self.tray_bitmaps, |known| tray::snap(known), |n, px| TrayBitmap::load(&self.g, n, px))
+    }
+    pub(crate) fn clear_tray_bitmaps(&mut self) {
+        self.tray_bitmaps.get_mut().clear();
+        if let Some(d) = self.tray_drag.take() {
+            self.untimer(crate::app::T_TRAY_OPEN);
+            unsafe { if GetCapture() == d.cap { let _ = ReleaseCapture(); } }
+            if d.opened { self.close_pop(); }
+        }
+    }
+
     /// 按这块屏的实际像素取，小图标才清晰
     fn ime_icon(&self) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {
         let (k, n) = self.ime_key()?;
@@ -531,16 +615,7 @@ impl App {
         let blur = look.0 < crate::config::CLEAR && full < 1.0;
         if !c.float_islands { self.bar.surf.glass(blur.then_some(plate), rad, c.blur); }
 
-        // 只在取快照时占锁：绘制可能被显示系统拖住（如睡眠唤醒），占着锁会堵死托盘线程，进而卡住所有应用
-        let mut tray = tray::snap(|rev| self.bar.tray.borrow().contains_key(&rev));
-        {
-            // 图标位图按版本号缓存，旧的丢弃
-            let mut m = self.bar.tray.borrow_mut();
-            m.retain(|r, _| tray.iter().any(|i| i.rev == *r));
-            for i in tray.iter() {
-                if let Some((n, px)) = &i.px { m.entry(i.rev).or_insert_with(|| self.g.bitmap(*n, px)); }
-            }
-        }
+        let mut tray = self.tray_snapshot();
         let mut zones: [Vec<Piece>; 3] = std::array::from_fn(|z| self.cfg.zones[z].iter().flat_map(|m| { let m = crate::config::mod_id(*m); self.stand_in(m).map(|p| vec![p]).unwrap_or_else(|| self.pieces(m, &tray)) }).collect());
         let pad = 8.0 + rad * 0.3;
         // 灵动岛占据正中，原本居中的模块移到右侧最前面
@@ -783,7 +858,7 @@ impl App {
                             let ic = &mut tray[*i];
                             let n = c.bar_icon + 1.0;
                             let op = if drag.is_some_and(|d| (d.hwnd, d.uid) == (ic.hwnd, ic.uid)) { 0.35 } else { self.tray_blink.opacity(ic) };
-                            if let Some(bm) = self.tray_pic(ic) { g.image(&bm, R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n), op); }
+                            if let Some(bm) = self.tray_pic(ic, g.lit()) { g.image(&bm, R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n), op); }
                             let (l, t) = (self.screen.left, b.surf.y);
                             ic.rect = RECT { left: l + (x * s) as i32, top: t + (c.bar_gap * s) as i32, right: l + ((x + p.w) * s) as i32, bottom: t + ((c.bar_gap + bh) * s) as i32 };
                         }
@@ -1186,10 +1261,10 @@ impl App {
     }
 
     pub fn tray_drag_start(&mut self, hwnd: isize, uid: u32, from: TrayFrom, cap: HWND, sx: i32, sy: i32) {
-        let ic = tray::snap(|_| true);
+        let ic = self.tray_snapshot();
         let Some(icon) = ic.iter().find(|i| (i.hwnd, i.uid) == (hwnd, uid)) else { return };
         self.tray_drag = Some(TrayDrag {
-            hwnd, uid, pic: self.tray_pic(icon), from, cap, start: (sx, sy),
+            hwnd, uid, pic: self.tray_pic(icon, self.g.dark), from, cap, start: (sx, sy),
             on: false, drop: TrayDrop::None, ghost: None, badge: 255, opened: false, over_more: false,
         });
         unsafe { SetCapture(cap); }
@@ -1580,6 +1655,123 @@ fn network(g: &Gfx, x: f32, y: f32, size: f32, net: sys::Net, fg: C) {
 
 #[cfg(test)]
 mod tests {
+    use super::{tray_inverse, tray_mono, tray_snapshot_with, Mono, TrayBitmap};
+
+    #[test]
+    fn tray_mono_limits() {
+        use Mono::*;
+        for (c, want) in [(0, Dark), (8, Dark), (15, Dark), (16, Keep), (128, Keep), (220, Keep), (239, Keep), (240, Light), (250, Light), (255, Light)] {
+            assert_eq!(tray_mono(&[c, c, c, 255]), want);
+        }
+        assert_eq!(tray_mono(&[]), Blank);
+        assert_eq!(tray_mono(&[0, 0, 0, 0, 255, 12, 34, 0]), Blank);
+        assert_eq!(tray_mono(&[255, 12, 34, 0, 255, 255, 255, 255]), Light);
+        assert_eq!(tray_mono(&[9, 9, 9, 8]), Keep);
+        assert_eq!(tray_mono(&[255; 7]), Keep);
+        assert_eq!(tray_mono(&[1, 1, 1, 1]), Keep); // 仅凭极低的 alpha 无法确定原灰度
+        for (a, b, want) in [(0, 255, Keep), (0, 3, Dark), (4, 0, Keep), (252, 255, Light), (255, 251, Keep), (15, 16, Keep), (239, 240, Keep)] {
+            assert_eq!(tray_mono(&[a, a, a, 255, b, b, b, 255]), want);
+        }
+        let metal: Vec<u8> = [255, 220, 160, 192, 240].into_iter().flat_map(|c| [c, c, c, 255]).collect();
+        assert_eq!(tray_mono(&metal), Keep);
+    }
+
+    #[test]
+    fn tray_mono_antialiasing() {
+        // 每种原灰度用一个不透明像素定色，逐个配上所有透明度的边缘像素。
+        for gray in 0..=255u32 {
+            let g = gray as u8;
+            let want = match g { 0..=15 => Mono::Dark, 240..=255 => Mono::Light, _ => Mono::Keep };
+            for a in 0..=255 {
+                for bias in [0, 127] {
+                    let c = ((gray * a + bias) / 255) as u8;
+                    assert_eq!(tray_mono(&[g, g, g, 255, c, c, c, a as u8]), want, "gray={gray} alpha={a} bias={bias}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tray_mono_preserves_color() {
+        for a in 1..=255u8 {
+            for (g, c, tint) in [(0, 0, 1), (255, a, a - 1)] {
+                for k in 0..3 {
+                    let mut px = [g, g, g, 255, c, c, c, a];
+                    px[4 + k] = tint;
+                    assert_eq!(tray_mono(&px), Mono::Keep);
+                }
+            }
+        }
+        let mut badge = vec![255; 32 * 32 * 4];
+        badge[1023 * 4..].copy_from_slice(&[0, 0, 255, 255]);
+        assert_eq!(tray_mono(&badge), Mono::Keep);
+    }
+
+    #[test]
+    fn tray_inverse_preserves_alpha() {
+        let mut px = vec![];
+        for a in 0..=255u8 {
+            for c in 0..=a { px.extend_from_slice(&[c, a - c, c, a]); }
+        }
+        let inv = tray_inverse(&px);
+        for (p, q) in px.chunks_exact(4).zip(inv.chunks_exact(4)) {
+            let a = p[3];
+            assert_eq!(q, &[a - p[0], a - p[1], a - p[2], a]);
+            assert!(q[..3].iter().all(|&c| c <= a));
+        }
+        assert_eq!(tray_inverse(&inv), px);
+        assert_eq!(tray_inverse(&[255, 12, 34, 0, 4, 2, 7, 6]), [0, 0, 0, 0, 2, 4, 0, 6]);
+    }
+
+    #[test]
+    fn tray_bitmap_contrast() {
+        let (white, black, color) = ([255; 4], [0, 0, 0, 255], [40, 80, 210, 255]);
+        for (px, light, dark, count) in [(white, white, black, 2), (black, white, black, 2), (color, color, color, 1)] {
+            let mut calls = 0;
+            let b = TrayBitmap::load_with::<[u8; 4]>(1, &px, |n, p| { assert_eq!(n, 1); calls += 1; p.try_into().ok() }).unwrap();
+            assert_eq!((*b.pick(true), *b.pick(false), calls), (light, dark, count));
+        }
+        let b = TrayBitmap::load_with(1, &white, |_, p| (p == white).then_some(white)).unwrap();
+        assert_eq!(*b.pick(false), white);
+        assert!(TrayBitmap::load_with::<()>(1, &black, |_, _| None).is_none());
+        for (n, px) in [(0, vec![]), (1, vec![0; 4]), (1, vec![255; 3]), (1, vec![255; 8]), (2, vec![255; 4]), (u32::MAX, vec![255; 4])] {
+            assert!(TrayBitmap::load_with::<()>(n, &px, |_, _| panic!("不应上传")).is_none());
+        }
+    }
+
+    #[test]
+    fn tray_bitmap_cache() {
+        use crate::tray::Icon;
+        let icon = |rev, px: [u8; 4]| Icon { rev, px: Some((1, px.to_vec())), ..Default::default() };
+        let live = std::cell::RefCell::new(vec![icon(1, [255; 4]), icon(2, [0; 4])]);
+        let cache = std::cell::RefCell::new(std::collections::HashMap::new());
+        let calls = std::cell::Cell::new(0);
+        let snap = |dry| tray_snapshot_with(
+            dry,
+            &cache,
+            |known| live.borrow().iter().map(|i| Icon { px: if known(i.rev) { None } else { i.px.clone() }, ..i.clone() }).collect(),
+            |n, px| TrayBitmap::load_with(n, px, |_, p| {
+                calls.set(calls.get() + 1);
+                Some(p[0])
+            }),
+        );
+        assert!(snap(true).iter().all(|i| i.px.is_none()));
+        assert!(cache.borrow().is_empty() && calls.get() == 0);
+        assert!(snap(false).iter().all(|i| i.px.is_some()));
+        assert!(cache.borrow()[&2].is_none());
+        for light in [true, false, true] {
+            assert!(snap(false).iter().all(|i| i.px.is_none()));
+            assert_eq!(*cache.borrow()[&1].as_ref().unwrap().pick(light), if light { 255 } else { 0 });
+            assert_eq!(calls.get(), 2);
+        }
+        *live.borrow_mut() = vec![icon(3, [40, 80, 210, 255])];
+        assert!(snap(true)[0].px.is_none() && cache.borrow().contains_key(&1));
+        assert!(snap(false)[0].px.is_some());
+        let m = cache.borrow();
+        assert_eq!((m.len(), calls.get()), (1, 3));
+        assert_eq!(*m[&3].as_ref().unwrap().pick(true), 40);
+    }
+
     #[test]
     fn ime_separate_targets() {
         let pieces = |mode, name, icon| super::ime_pieces(mode, name, icon, false, |_| 14.0);

@@ -1930,7 +1930,7 @@ impl App {
         r.flip(t!("tab.control"), "st_control");
         r.head(t!("set.tray"));
         r.switch(t!("set.tray.drag"), t!("set.tray.drag.sub"), self.cfg.tray_drag, Act::Toggle("tray_drag"));
-        let ic = tray::snap(|_| true);
+        let ic = self.tray_snapshot();
         let (show, rest) = self.cfg.tray_split(&ic);
         let mut all = [show.clone(), rest].concat();
         all.sort();
@@ -1938,7 +1938,7 @@ impl App {
             let i = &ic[n];
             let y = r.y;
             r.switch(&format!("        {}", tray::label(i, &ic)), "", show.contains(&n), Act::TrayKeep(self.cfg.tray_key(i, &ic), !show.contains(&n)));
-            if let Some(b) = self.tray_pic(i) { r.g.image(&b, R::new(r.x(), y + 10.0, 18.0, 18.0), 1.0); }
+            if let Some(b) = self.tray_pic(i, r.g.dark) { r.g.image(&b, R::new(r.x(), y + 10.0, 18.0, 18.0), 1.0); }
         }
         r.slide(t!("set.tray.max"), "tray_max", px);
         if !self.cfg.trays.is_empty() || !self.cfg.tray_order.is_empty() { let fg = r.g.fg(); r.btns(vec![(t!("set.tray.reset"), fg, Act::TrayAuto)]); }
