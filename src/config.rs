@@ -194,6 +194,15 @@ pub const PALS: [Pal; 12] = [
     pal("pal.midnight", (0x000000, 0xF2F2F7), (0xFFFFFF, 0x101012), 0x5E5CE6),
 ];
 
+fn effective_dark(theme: u8, system_dark: bool, hour: u16) -> bool {
+    match theme {
+        1 => false,
+        2 => true,
+        3 => !(7..19).contains(&hour),
+        _ => system_dark,
+    }
+}
+
 impl Opts {
     /// 一个选项的值写成文字
     fn text_of(&mut self, k: &str) -> Option<String> {
@@ -219,12 +228,9 @@ impl Opts {
     }
     /// 按主题设置决定是否深色
     pub fn dark(&self) -> bool {
-        match self.theme {
-            1 => false,
-            2 => true,
-            3 => { let h = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wHour; !(7..19).contains(&h) }
-            _ => crate::sys::dark(),
-        }
+        let system = !matches!(self.theme, 1..=3) && crate::sys::dark();
+        let hour = if self.theme == 3 { unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wHour } else { 0 };
+        effective_dark(self.theme, system, hour)
     }
     /// Dock 上默认的运行指示跟着底板的画法走；主人指定过的听主人的
     pub fn dot(&self) -> u8 { match (self.dot_style, self.finish) { (0, BOLD) => 4, (0, NEON) => 2, (0, FLAT) => 3, (0, _) => 1, (k, _) => k } }
@@ -870,6 +876,17 @@ pub fn fmt_time(f: &str, t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dark_mode_follows_system_fixed_or_night_hours() {
+        for system in [false, true] {
+            assert_eq!(effective_dark(0, system, 12), system);
+            assert!(!effective_dark(1, system, 0));
+            assert!(effective_dark(2, system, 12));
+            for (hour, minute, dark) in [(6, 59, true), (7, 0, false), (18, 59, false), (19, 0, true), (0, 0, true)] {
+                assert_eq!(effective_dark(3, system, hour), dark, "{hour:02}:{minute:02}");
+            }
+        }
+    }
     #[test]
     fn retired_lens_does_not_change_material_or_neighboring_controls() {
         let c = Config::parse("lens=1\nstyle=1\nlens_power=0.8\ncontrol2=genie,lens,media\ncontrol_order=lens,media,genie\n");

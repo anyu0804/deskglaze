@@ -2184,7 +2184,7 @@ impl App {
                             (text, if inf.wifi.is_some() { ic } else { wifi_glyph(self.st.net) }, on, Act::Wifi)
                         }
                         "bt" => (st(inf.bt).into(), ic, inf.bt == Some(true), Act::Bt),
-                        "dark" => (oo(sys::dark()), ic, sys::dark(), Act::Dark),
+                        "dark" => { let on = !g.dry.get() && sys::DarkScope::Both.active(); (oo(on), ic, on, Act::Dark) }
                         "dnd" => (oo(self.cfg.dnd), ic, self.cfg.dnd, Act::Toggle("dnd")),
                         "hide" => (oo(self.cfg.autohide), ic, self.cfg.autohide, Act::Toggle("autohide")),
                         "genie" => (oo(self.cfg.genie), ic, self.cfg.genie, Act::Toggle("genie")),
@@ -3446,7 +3446,7 @@ impl App {
             }
             Act::Wlan(d) => { let d = d.clone(); return self.wifi_do(&d); }
             Act::Bluetooth(d) => return self.bluetooth_do(d.clone()),
-            Act::Dark => { sys::set_dark(!sys::dark()); return; }
+            Act::Dark => return self.toggle_dark(sys::DarkScope::Both),
             Act::Output(id) => { sys::set_output(id); return; }
             Act::Media(c) => { let c = *c; if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); } self.bg(move || sys::media_cmd(c)); return; }
             Act::PreviewMedia(h, c) => {

@@ -647,8 +647,27 @@ impl Icons {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ThemeState { system: bool, apps: bool, effective: bool, transparency: bool }
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ThemePlan { theme_changed: bool, refresh_control: bool, refresh_island: bool }
+
+impl ThemeState {
+    fn read(effective: bool) -> Self {
+        Self { system: sys::DarkScope::System.active(), apps: sys::DarkScope::Apps.active(), effective, transparency: sys::transparency() }
+    }
+    fn plan(self, next: Self, scope: sys::DarkScope) -> ThemePlan {
+        let theme_changed = self.effective != next.effective || self.transparency != next.transparency;
+        let system = self.system != next.system;
+        let button = match scope { sys::DarkScope::Apps => self.apps != next.apps, _ => system };
+        ThemePlan { theme_changed, refresh_control: system && !theme_changed, refresh_island: theme_changed || button }
+    }
+}
+
 pub struct App {
     pub g: Gfx,
+    theme: ThemeState,
     pub cfg: Config,
     pub ctl: HWND,
     pub scale: f32,
@@ -1216,6 +1235,7 @@ impl App {
         let all = view::displays();
         let view::Info { id, mon, rect: screen, scale, hz, .. } = all[view::pick_home(&all, &cfg.home)].clone();
         let mut a = App {
+            theme: ThemeState::read(g.dark),
             capture_paused: None,
             icons: Icons::new(ctl), tasks: Tasks::new(), scout: tasks::Scout::new(ctl.0 as isize), ime_ask: sys::ImeAsk::new(ctl.0 as isize), born_wait: vec![], relay: false, relay_dock: false, back: false, shape: 0, fit_on: false, osd_fade: crate::fade::Fade::new(), wins: vec![], fg: 0, game: Default::default(), mru: vec![], flash: HashSet::new(), tray_blink: Default::default(),
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
@@ -1284,6 +1304,12 @@ impl App {
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         let ms = if self.cfg.secs() && self.shows("clock") { 1000 - t.wMilliseconds as u32 } else { (60 - t.wSecond as u32) * 1000 - t.wMilliseconds as u32 };
         self.timer(T_CLOCK, ms + 5);
+    }
+
+    // 睡醒可能跨过整点，分钟数却没变。显示秒数时也只在跨界时重读注册表。
+    fn clock_theme(&mut self) {
+        if self.cfg.theme == 3 && self.cfg.dark() != self.g.dark && self.refresh_theme() { return; }
+        self.draw_bars();
     }
 
     fn sync_alt_tab_hotkeys(&mut self) {
@@ -1436,12 +1462,67 @@ impl App {
             ":desktop" | ":shot" | ":record" | ":cast" => tasks::system(target),
             ":lock" => sys::lock(),
             ":dnd" => self.flip("dnd"),
-            ":dark" => sys::set_dark(!sys::dark()),
+            ":dark" => self.toggle_dark(sys::DarkScope::Both),
             ":prev" | ":playpause" | ":next" => { let c = match target { ":prev" => 0, ":next" => 2, _ => 1 }; self.bg(move || sys::media_cmd(c)); }
             t if t.starts_with(":plugin:") => self.open_plugin(&t[":plugin:".len()..]),
             t if t.starts_with(':') => log(&format!("没有这个命令: {t}")),
             t => tasks::launch(t, args),
         }
+    }
+
+    pub(crate) fn toggle_dark(&mut self, scope: sys::DarkScope) {
+        // 按真实的 Windows 设置切换，不受调试配色影响。排队后由主位处理，不等广播回送。
+        if scope.toggle() { crate::emit(Ev::Theme); }
+    }
+
+    /// 返回是否已经重画了所有顶栏。
+    fn refresh_theme(&mut self) -> bool { self.home(|a| a.sync_theme(false)) }
+
+    fn sync_theme(&mut self, wallpaper: bool) -> bool {
+        let next = ThemeState::read(self.cfg.dark());
+        if !wallpaper && next == self.theme { return false; }
+        let plan = self.theme.plan(next, self.cfg.isle_dark_scope.into());
+        self.theme = next;
+        let glass = self.g.has_glass();
+        if plan.theme_changed || wallpaper {
+            let tone = crate::tile::LOOK.load(SeqCst);
+            look(&mut self.g, &self.cfg, &mut []);
+            self.theme.effective = self.g.dark;
+            if tone != crate::tile::LOOK.load(SeqCst) { self.icons.clear(); }
+        }
+        if plan.theme_changed {
+            self.plugins.theme(self.g.dark);
+            self.layer_redraw();
+            self.glide.part.set(None);
+            *self.switcher.dirty_rects.get_mut() = None;
+            if glass != self.g.has_glass() {
+                self.tray_drag_cancel();
+                self.toast = None;
+                self.each(|a| {
+                    a.bar_lost();
+                    a.dock_lost();
+                    a.close_pop();
+                    a.sub = None;
+                });
+                self.release_switcher_cache();
+                self.rebuild_surfaces();
+                self.prefs_rebuild();
+            }
+            self.redraw_all();
+        } else if plan.refresh_control {
+            self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.draw_pop(); });
+        }
+        if plan.refresh_island && self.island.is_some() { self.island_update(); }
+        if plan.theme_changed {
+            self.draw_toast();
+            // redraw_all 已画过 pop 本身，叠在面板上的菜单和任意深度的子菜单留到下一帧。
+            self.each(|a| {
+                for mut menu in [a.sub.as_mut(), a.pop.as_mut().and_then(|p| p.child.as_deref_mut())] {
+                    while let Some(p) = menu { p.stale = true; menu = p.child.as_deref_mut(); }
+                }
+            });
+        }
+        plan.theme_changed
     }
 
     /// 运行到期的插件并安排下一次；没有启用插件时不留任何定时器
@@ -1607,6 +1688,9 @@ impl App {
         let glass = self.g.has_glass();
         let (tone, ui) = (crate::tile::LOOK.load(SeqCst), view::ui());
         look(&mut self.g, &self.cfg, &mut []);
+        let next = ThemeState::read(self.g.dark);
+        let theme_changed = self.theme.plan(next, self.cfg.isle_dark_scope.into()).theme_changed;
+        self.theme = next;
         if tone != crate::tile::LOOK.load(SeqCst) { self.icons.clear(); }
         self.corner_arm();
         let n = self.cfg.clone();
@@ -1662,7 +1746,7 @@ impl App {
             (c.desk_ink, c.style, c.alpha, c.blur, c.finish, c.edge, c.shadow, c.shadow_dist, c.shadow_angle),
             (c.theme, c.palette, c.accent, c.accent_auto, c.tones, c.font),
         );
-        if layer_look(&n) != layer_look(old) { self.layer_redraw(); }
+        if theme_changed || layer_look(&n) != layer_look(old) { self.layer_redraw(); }
         if glass != self.g.has_glass() {
             self.tray_drag_cancel();
             self.toast = None;
@@ -2691,8 +2775,6 @@ impl App {
             Ev::Timer(T_CLOCK) => {
                 self.arm_clock();
                 if self.bar.minute_changed() {
-                    // 「夜间自动」按钟点切换
-                    if self.cfg.theme == 3 && self.cfg.dark() != self.g.dark { self.g.dark = self.cfg.dark(); self.redraw_all(); }
                     self.st.battery = sys::battery(); notify::send(notify::Cmd::Sync); taskbar::keep_hidden(); self.each(|a| a.check_reserve());
                     // 每分钟看一眼：内存又涨上去了就还一次
                     if heavy() { self.timer(T_TRIM, 3000); }
@@ -2701,7 +2783,7 @@ impl App {
                     if self.cfg.bin_visible() { tasks::bin_async(self.ctl); }
                     // 只改缩放时系统不一定通知
                     if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); } }
-                self.draw_bars();
+                self.clock_theme();
             }
             Ev::Timer(T_TRAY_BLINK) => self.update_tray_blink(true),
             Ev::Timer(T_IME) => {
@@ -2876,13 +2958,7 @@ impl App {
             Ev::AltTabCancel(sid) => self.switcher_cancel_any(sid),
             Ev::Display => { self.tray_drag_cancel(); self.timer(T_DISPLAY, 600); }
             Ev::Text => if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); },
-            Ev::Theme => {
-                look(&mut self.g, &self.cfg, &mut []);
-                self.plugins.theme(self.g.dark);
-                if self.island.as_ref().is_some_and(|i| i.open) { self.island_update(); }
-                self.layer_redraw();
-                self.redraw_all();
-            }
+            Ev::Theme => { self.refresh_theme(); }
             Ev::Power => {
                 self.layer_changed(false);
                 self.anim();
@@ -2890,7 +2966,7 @@ impl App {
                 self.plugins.tell("power",None,"{}");
                 // 睡醒了：睡着时到点的马上补上
                 self.plug_tick();
-                self.draw_bars();
+                self.clock_theme();
                 if let (Some(a), Some(b)) = (old, self.st.battery) { if a.1 != b.1 { self.island_flash(crate::island::Flash::Power(b.0, b.1)); } }
             }
             Ev::Toast(h) => {
@@ -3259,11 +3335,7 @@ impl App {
     pub fn note(&mut self, n: usize) {
         match n {
             NOTE_WALL => {
-                if self.cfg.accent_auto {
-                    let tone = crate::tile::LOOK.load(SeqCst);
-                    look(&mut self.g, &self.cfg, &mut []);
-                    if tone != crate::tile::LOOK.load(SeqCst) { self.icons.clear(); }
-                }
+                if self.cfg.accent_auto && self.home(|a| a.sync_theme(true)) { return; }
                 self.draw_prefs();
                 self.draw_bars();
                 self.dirty_docks();
@@ -3606,6 +3678,27 @@ mod tests {
     use crate::gfx::Coverage;
     use std::collections::HashMap;
     use windows::Win32::Foundation::{HWND, RECT};
+
+    #[test]
+    fn theme_refreshes_only_affected_buttons_and_skips_broadcast_echoes() {
+        use super::{ThemePlan, ThemeState};
+        use crate::sys::DarkScope::{Apps, Both, System};
+        let old = ThemeState { system: false, apps: false, effective: false, transparency: true };
+        let apps = ThemeState { apps: true, ..old };
+        let system = ThemeState { system: true, ..old };
+        let island = ThemePlan { refresh_island: true, ..Default::default() };
+        assert_eq!(old.plan(apps, Apps), island);
+        assert_eq!(old.plan(apps, Both), ThemePlan::default());
+        assert_eq!(old.plan(apps, System), ThemePlan::default());
+        assert_eq!(old.plan(system, Apps), ThemePlan { refresh_control: true, ..Default::default() });
+        assert_eq!(old.plan(system, Both), ThemePlan { refresh_control: true, ..island });
+        let full = ThemePlan { theme_changed: true, refresh_control: false, refresh_island: true };
+        for next in [ThemeState { effective: true, ..old }, ThemeState { transparency: false, ..old }, ThemeState { effective: true, ..system }] {
+            assert_eq!(old.plan(next, Apps), full);
+            assert_eq!(next.plan(next, Apps), ThemePlan::default());
+        }
+        assert_eq!(apps.plan(apps, Apps), ThemePlan::default());
+    }
 
     #[test]
     fn apps_inbox_discards_closed_sessions_and_waits_for_shell() {

@@ -1,4 +1,7 @@
 //! 系统状态与控制：音量、亮度、网络、电量、无线、输入法、主题、媒体、虚拟桌面。
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::Mutex;
+use std::time::Instant;
 use windows::core::{implement, interface, w, IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT, HSTRING, PCWSTR};
 use windows::Devices::Radios::*;
 use windows::Media::Control::*;
@@ -58,6 +61,18 @@ impl From<u8> for DarkScope {
     }
 }
 
+// 掩码和错误都按 keys 的顺序记录；没选的键不算成功。
+#[derive(Default)]
+struct DarkWrite { written: u8, errors: [Option<WIN32_ERROR>; 2] }
+
+impl DarkWrite {
+    fn notify(self, send: impl FnOnce()) -> bool {
+        if self.written == 0 { return false; }
+        send();
+        true
+    }
+}
+
 impl DarkScope {
     // 第一项决定按钮状态和切换方向。两个模式不一致时，联动仍以 Windows 模式为准。
     fn keys(self) -> &'static [PCWSTR] {
@@ -69,24 +84,76 @@ impl DarkScope {
             Self::System => &[SYSTEM],
         }
     }
-    pub fn active(self) -> bool { reg_dw(THEME, self.keys()[0]).unwrap_or(1) == 0 }
-    pub fn set(self, on: bool) {
-        let v = (!on) as u32;
-        unsafe {
-            for &n in self.keys() {
-                let _ = RegSetKeyValueW(HKEY_CURRENT_USER, THEME, n, REG_DWORD.0, Some(&v as *const _ as _), 4);
+    fn active_with(self, read: impl FnOnce(PCWSTR) -> Option<u32>) -> bool { read(self.keys()[0]).unwrap_or(1) == 0 }
+    pub fn active(self) -> bool { self.active_with(|key| reg_dw(THEME, key)) }
+    fn write_with(self, on: bool, mut write: impl FnMut(PCWSTR, u32) -> WIN32_ERROR) -> DarkWrite {
+        let mut result = DarkWrite::default();
+        for (i, &key) in self.keys().iter().enumerate() {
+            let e = write(key, (!on) as u32);
+            if e.is_ok() { result.written |= 1 << i; } else { result.errors[i] = Some(e); }
+        }
+        result
+    }
+    fn toggle_with(self, read: impl FnOnce(PCWSTR) -> Option<u32>, write: impl FnMut(PCWSTR, u32) -> WIN32_ERROR) -> DarkWrite {
+        self.write_with(!self.active_with(read), write)
+    }
+    pub fn toggle(self) -> bool { self.toggle_with(|key| reg_dw(THEME, key), write_dark).notify(notify_theme) }
+}
+
+fn write_dark(key: PCWSTR, v: u32) -> WIN32_ERROR {
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, THEME, key, REG_DWORD.0, Some(&v as *const _ as _), 4) }
+}
+
+// WM_SETTINGCHANGE 带指针，必须同步发送。超时按窗口计算，整次广播只能在后台等。
+fn broadcast_theme_with(send: impl FnOnce(HWND, u32, WPARAM, LPARAM, SEND_MESSAGE_TIMEOUT_FLAGS, u32, Option<*mut usize>) -> LRESULT) -> Result<(), WIN32_ERROR> {
+    let s = w!("ImmersiveColorSet");
+    unsafe { SetLastError(ERROR_SUCCESS); }
+    let r = send(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(s.0 as isize), SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, None);
+    if r.0 != 0 { Ok(()) } else { Err(unsafe { GetLastError() }) }
+}
+
+struct ThemeNotifier(Mutex<Option<SyncSender<()>>>);
+
+impl ThemeNotifier {
+    fn notify(&self, mut broadcast: impl FnMut() -> Result<(), WIN32_ERROR> + Send + 'static) {
+        // 工作线程不碰这把锁。广播只提示重读注册表，发送期间的连点合并成一次补发。
+        let Ok(mut slot) = self.0.try_lock() else { return };
+        if let Some(tx) = &*slot {
+            match tx.try_send(()) {
+                Ok(()) | Err(TrySendError::Full(())) => return,
+                Err(TrySendError::Disconnected(())) => {}
             }
-            let s = w!("ImmersiveColorSet");
-            let _ = SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(s.0 as isize));
+        }
+        let (tx, rx) = sync_channel::<()>(1);
+        if std::thread::Builder::new().spawn(move || {
+            let mut logged: Option<Instant> = None;
+            for () in rx {
+                if let Err(e) = broadcast() {
+                    if logged.is_some_and(|t| t.elapsed().as_secs() < 60) { continue; }
+                    logged = Some(Instant::now());
+                    if e == ERROR_SUCCESS { crate::config::log("主题广播失败，系统未提供错误码"); }
+                    else { crate::config::log(&format!("主题广播失败: {}", e.0)); }
+                }
+            }
+        }).is_ok() {
+            let _ = tx.try_send(());
+            *slot = Some(tx);
         }
     }
 }
+
+fn notify_theme() {
+    static NOTIFIER: ThemeNotifier = ThemeNotifier(Mutex::new(None));
+    NOTIFIER.notify(|| broadcast_theme_with(|h, m, w, l, flags, ms, result| unsafe { SendMessageTimeoutW(h, m, w, l, flags, ms, result) }));
+}
+
 /// 顶栏 / Dock 跟随「Windows 模式」
 pub fn dark() -> bool {
     if cfg!(debug_assertions) && std::env::var_os("DESKGLAZE_DARK").is_some() { return true; }
     DarkScope::System.active()
 }
-pub fn set_dark(on: bool) { DarkScope::Both.set(on); }
+#[allow(dead_code)]
+pub fn set_dark(on: bool) { DarkScope::Both.write_with(on, write_dark).notify(notify_theme); }
 
 /// (桌面总数, 当前序号)
 pub fn desktops() -> (usize, usize) {
@@ -877,6 +944,107 @@ pub(crate) fn test_command(program: impl AsRef<std::ffi::OsStr>) -> std::process
 #[cfg(test)]
 pub(crate) fn test_window_x() -> i32 {
     unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) - 1024 }
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    #[test]
+    fn toggle_uses_first_selected_mode_and_writes_all_selected_keys() {
+        const SYSTEM: &str = "SystemUsesLightTheme";
+        const APPS: &str = "AppsUseLightTheme";
+        for (scope, keys) in [(0, &[SYSTEM, APPS][..]), (1, &[APPS][..]), (2, &[SYSTEM][..])] {
+            for (system, apps) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                let mode = DarkScope::from(scope);
+                let read = |key: PCWSTR| match unsafe { key.to_string().unwrap() }.as_str() {
+                    SYSTEM => Some(system), APPS => Some(apps), _ => unreachable!(),
+                };
+                let light = if scope == 1 { apps } else { system };
+                assert_eq!(mode.active_with(read), light == 0);
+                let mut writes = vec![];
+                let result = mode.toggle_with(read, |key, v| {
+                    writes.push((unsafe { key.to_string().unwrap() }, v));
+                    ERROR_SUCCESS
+                });
+                assert_eq!(writes, keys.iter().map(|&k| (k.to_owned(), 1 - light)).collect::<Vec<_>>());
+                assert!(result.notify(|| {}));
+            }
+        }
+    }
+
+    #[test]
+    fn theme_writes_continue_after_failure_and_notify_once_if_any_succeeded() {
+        for (first, second, mask) in [
+            (ERROR_ACCESS_DENIED, ERROR_SUCCESS, 2), (ERROR_SUCCESS, ERROR_ACCESS_DENIED, 1),
+            (ERROR_SUCCESS, ERROR_SUCCESS, 3), (ERROR_ACCESS_DENIED, ERROR_INVALID_DATA, 0),
+        ] {
+            let mut codes = [first, second].into_iter();
+            let result = DarkScope::Both.write_with(true, |_, _| codes.next().unwrap());
+            assert_eq!(result.written, mask);
+            assert_eq!(result.errors, [first, second].map(|e| (e != ERROR_SUCCESS).then_some(e)));
+            let mut calls = 0;
+            assert_eq!(result.notify(|| calls += 1), mask != 0);
+            assert_eq!(calls, (mask != 0) as usize);
+        }
+        let failed = DarkScope::Apps.write_with(false, |_, _| ERROR_ACCESS_DENIED);
+        assert!(!failed.notify(|| panic!("全失败不应广播")));
+    }
+
+    #[test]
+    fn theme_broadcast_uses_synchronous_timeout_and_preserves_errors() {
+        unsafe { SetLastError(ERROR_ACCESS_DENIED); }
+        let result = broadcast_theme_with(|h, m, w, l, flags, ms, out| {
+            assert_eq!(unsafe { GetLastError() }, ERROR_SUCCESS);
+            assert_eq!(h, HWND_BROADCAST);
+            assert_eq!((m, w.0), (WM_SETTINGCHANGE, 0));
+            assert_ne!(l.0, 0);
+            assert_eq!(unsafe { PCWSTR(l.0 as _).to_string().unwrap() }, "ImmersiveColorSet");
+            assert_eq!(flags, SMTO_ABORTIFHUNG | SMTO_BLOCK);
+            assert_eq!(ms, 200);
+            assert!(out.is_none());
+            unsafe { SetLastError(ERROR_TIMEOUT); }
+            LRESULT(1)
+        });
+        assert_eq!(result, Ok(()));
+        for code in [ERROR_MESSAGE_SYNC_ONLY, ERROR_TIMEOUT] {
+            assert_eq!(broadcast_theme_with(|_, _, _, _, _, _, _| {
+                unsafe { SetLastError(code); }
+                LRESULT(0)
+            }), Err(code));
+        }
+        // API 可能失败却没写错误码，不能沿用上一次的错误或当成成功。
+        assert_eq!(broadcast_theme_with(|_, _, _, _, _, _, _| LRESULT(0)), Err(ERROR_SUCCESS));
+    }
+
+    #[test]
+    fn theme_notifier_reconnects_and_coalesces_clicks_even_after_failure() {
+        let (tx, rx) = sync_channel(1);
+        drop(rx);
+        let notifier = ThemeNotifier(Mutex::new(Some(tx)));
+        let (sent, calls) = channel();
+        let (resume, wait) = channel();
+        let mut first = true;
+        let worker = sent.clone();
+        notifier.notify(move || {
+            worker.send(std::thread::current().id()).unwrap();
+            if std::mem::take(&mut first) { wait.recv_timeout(std::time::Duration::from_secs(10)).unwrap(); return Err(ERROR_TIMEOUT); }
+            Ok(())
+        });
+        let id = calls.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_ne!(id, std::thread::current().id());
+        for _ in 0..100 {
+            let other = sent.clone();
+            notifier.notify(move || { other.send(std::thread::current().id()).unwrap(); Ok(()) });
+        }
+        // 关闭入口后才放行第一次发送。等所有发送端退出，恰好还有同一线程的那次补发。
+        drop(sent);
+        drop(notifier);
+        resume.send(()).unwrap();
+        assert_eq!(calls.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), id);
+        assert!(matches!(calls.recv_timeout(std::time::Duration::from_secs(10)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected)));
+    }
 }
 
 #[cfg(test)]

@@ -239,6 +239,7 @@ impl Scene {
     fn control(&mut self, name: &str, data: &str, ctl: HWND) {
         match name {
             "@redraw" => {
+                crate::app::sync_glass(&mut self.g, &self.cfg, &mut self.layers);
                 self.wall(ctl);
                 self.layer_redraw();
             }

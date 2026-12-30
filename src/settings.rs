@@ -4084,6 +4084,13 @@ impl App {
         let Ok(s) = self.prefs_surf() else { return };
         self.prefs_motion = None;
         if let Some(p) = self.prefs_mut() {
+            if p.drag.take().is_some() {
+                unsafe {
+                    if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == p.surf.hwnd {
+                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                    }
+                }
+            }
             p.surf = s;
             if p.min { p.surf.minimize_settings(); }
         }

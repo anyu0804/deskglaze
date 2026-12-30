@@ -340,6 +340,16 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
     LRESULT(0)
 }
 
+// 主控窗口和各屏上下两个占位窗口都会收到同一次广播。
+fn main_ctl(ctl: Option<&isize>, h: isize) -> bool { ctl == Some(&h) }
+
+#[test]
+fn settings_broadcast_only_reaches_main_ctl_once() {
+    let windows = [1, 2, 3, 4, 5, 6, 7];
+    assert!(!main_ctl(None, 1));
+    assert_eq!(windows.into_iter().filter(|&h| main_ctl(Some(&3), h)).collect::<Vec<_>>(), [3]);
+}
+
 unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (hook, created) = MSGS.with(|m| *m.borrow());
     match m {
@@ -372,10 +382,12 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_DISPLAYCHANGE => emit(Ev::Display),
         WM_CLIPBOARDUPDATE => emit(Ev::Note(NOTE_CLIP)),
         WM_SETTINGCHANGE => {
-            if lp.0 != 0 && PCWSTR(lp.0 as _).to_string().is_ok_and(|s| s == "ImmersiveColorSet") { emit(Ev::Theme) }
             if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 { emit(Ev::Wall) }
-            if wp.0 as u32 == SPI_SETWORKAREA.0 && APP_CTL.get() == Some(&(h.0 as isize)) { emit(Ev::TaskbarState); }
-            if view::follows() { emit(Ev::Text) }
+            if main_ctl(APP_CTL.get(), h.0 as isize) {
+                if lp.0 != 0 && PCWSTR(lp.0 as _).to_string().is_ok_and(|s| s == "ImmersiveColorSet") { emit(Ev::Theme) }
+                if wp.0 as u32 == SPI_SETWORKAREA.0 { emit(Ev::TaskbarState); }
+                if view::follows() { emit(Ev::Text) }
+            }
         }
         WM_WTSSESSION_CHANGE => match wp.0 {
             7=>emit(Ev::Note(NOTE_LOCK)),8=>emit(Ev::Note(NOTE_UNLOCK)),_=>{}

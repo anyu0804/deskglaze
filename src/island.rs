@@ -1439,11 +1439,7 @@ impl App {
             Do::Player => { self.show_player(); return; }
             Do::Seek => return,
             Do::Mute => return self.run(Act::Mute),
-            Do::Quick(2) => {
-                let scope = sys::DarkScope::from(self.cfg.isle_dark_scope);
-                scope.set(!scope.active());
-                return self.island_update();
-            }
+            Do::Quick(2) => return self.toggle_dark(self.cfg.isle_dark_scope.into()),
             Do::Quick(k) => {
                 self.run(match k { 0 => Act::Toggle("dnd"), 1 => Act::Mute, 3 => Act::Launch(":shot".into(), String::new()), 4 => Act::Lock, _ => Act::Monitor });
                 return self.island_draw();
